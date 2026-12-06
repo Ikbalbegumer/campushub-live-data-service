@@ -1,5 +1,5 @@
 # Go resmi imajını temel al
-FROM golang:1.22-alpine
+FROM golang:latest
 
 # Çalışma dizinini ayarla
 WORKDIR /app
