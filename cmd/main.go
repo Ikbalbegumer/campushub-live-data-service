@@ -1,102 +1,176 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"strconv"
+	"sync"
 
 	"campushub-live-data/internal/stream"
 	"github.com/gorilla/websocket"
 )
 
-// Tarayıcı bağlantıları için WebSocket ayarı (CORS engeline takılmamak için Origin kontrolünü kapatıyoruz)
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
 		return true
 	},
 }
 
-// Global olarak bağlı olan istemcileri tutmak için mekanizma
-var clients = make(map[*websocket.Conn]bool)
-var broadcast = make(chan stream.Event)
+var (
+	clients    = make(map[*websocket.Conn]bool)
+	clientsMu  sync.Mutex
+	broadcast  = make(chan stream.Event, 100)
+	controller *stream.Controller
+)
+
+func enableCORS(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return true
+	}
+	return false
+}
+
+func healthHandler(w http.ResponseWriter, r *http.Request) {
+	if enableCORS(w, r) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`{"service":"live-data-service","status":"UP","version":"1.0.0"}`))
+}
+
+func startStreamHandler(w http.ResponseWriter, r *http.Request) {
+	if enableCORS(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	newRate := 0
+	var body struct {
+		Rate int `json:"rate"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err == nil && body.Rate > 0 {
+		newRate = body.Rate
+	}
+	if newRate == 0 {
+		if q := r.URL.Query().Get("rate"); q != "" {
+			if parsed, err := strconv.Atoi(q); err == nil && parsed > 0 {
+				newRate = parsed
+			}
+		}
+	}
+
+	currentRate := controller.Start(newRate)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"status": "started",
+		"rate":   currentRate,
+	})
+}
+
+func stopStreamHandler(w http.ResponseWriter, r *http.Request) {
+	if enableCORS(w, r) {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	controller.Stop()
+	w.Header().Set("Content-Type", "application/json")
+	w.Write([]byte(`{"status":"stopped"}`))
+}
 
 func handleConnections(w http.ResponseWriter, r *http.Request) {
-	// HTTP isteğini WebSocket bağlantısına yükselt
 	ws, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Printf("WebSocket upgrade hatası: %v", err)
 		return
 	}
-	defer ws.Close()
+	defer func() {
+		clientsMu.Lock()
+		delete(clients, ws)
+		clientsMu.Unlock()
+		ws.Close()
+		log.Printf("İstemci bağlantısı kesildi.")
+	}()
 
-	// Yeni istemciyi kaydet
+	clientsMu.Lock()
 	clients[ws] = true
+	clientsMu.Unlock()
 	log.Printf("Yeni bir tarayıcı istemcisi bağlandı!")
 
 	for {
-		// Bağlantının kopmadığını anlamak için okuma döngüsü
-		_, _, err := ws.ReadMessage()
-		if err != nil {
-			delete(clients, ws)
-			log.Printf("İstemci bağlantısı kesildi.")
+		if _, _, err := ws.ReadMessage(); err != nil {
 			break
 		}
 	}
 }
 
-// Kanaldan gelen verileri bağlı tüm tarayıcılara WebSocket üzerinden yayınlayan fonksiyon
 func handleMessages() {
-	for {
-		event := <-broadcast
-		// Her bir bağlı istemciye JSON formatında veriyi gönder
+	for event := range broadcast {
+		clientsMu.Lock()
 		for client := range clients {
-			err := client.WriteJSON(event)
-			if err != nil {
+			if err := client.WriteJSON(event); err != nil {
 				log.Printf("WebSocket yazma hatası: %v", err)
 				client.Close()
 				delete(clients, client)
 			}
 		}
+		clientsMu.Unlock()
 	}
 }
 
 func main() {
 	fmt.Println("CampusHub Live Data Service başlatılıyor...")
 
-	// 1. Sağlık Kontrolü Uç Noktası
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK - Servis ayakta ve veri akisina hazir!"))
-	})
+	defaultRate := 50
+	if envRate := os.Getenv("DEFAULT_RATE"); envRate != "" {
+		if parsed, err := strconv.Atoi(envRate); err == nil && parsed > 0 {
+			defaultRate = parsed
+		}
+	}
 
-	// 2. WebSocket Bağlantı Noktası (Arayüzün bağlandığı adres)
+	dataFile := os.Getenv("DATA_FILE")
+	if dataFile == "" {
+		dataFile = "data/events_converted.csv"
+	}
+
+	controller = stream.NewController(defaultRate)
+
+	http.HandleFunc("/health", healthHandler)
+	http.HandleFunc("/stream/start", startStreamHandler)
+	http.HandleFunc("/stream/stop", stopStreamHandler)
 	http.HandleFunc("/ws", handleConnections)
 
-	// 3. Veri akışı için bir kanal (Channel) oluştur
-	eventChan := make(chan stream.Event)
+	eventChan := make(chan stream.Event, 100)
+	go controller.StartDataStream(dataFile, eventChan)
 
-	// 4. İrem'in Veri Akış Motorunu Arka Planda Başlat (Saniyede 5 veri)
-	go stream.StartDataStream("data/events_converted.csv", 5, eventChan)
-
-	// 5. SİSTEMLERİN BİRLEŞTİĞİ NOKTA
-	// Kanaldan gelen verileri yakalayıp hem terminale bas hem de broadcast kanalına aktar
 	go func() {
 		for e := range eventChan {
-			// Terminalden akışı takip etmek için log
-			fmt.Printf("⚡ CANLI: %s kullanıcısı %s ürününü %s yaptı.\n", e.UserID, e.EventID, e.Action)
-			
-			// WebSocket'e bağlı olan tüm tarayıcılara fırlat
-			broadcast <- e 
+			broadcast <- e
 		}
 	}()
 
-	// Mesaj yayın mekanizmasını arka planda çalıştır
 	go handleMessages()
 
-	// Sunucuyu 8080 portunda ayağa kaldır
-	port := ":8080"
-	fmt.Printf("Sunucu %s portunda dinleniyor...\n", port)
-	if err := http.ListenAndServe(port, nil); err != nil {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	fmt.Printf("Sunucu :%s portunda dinleniyor...\n", port)
+	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		log.Fatalf("Sunucu başlatılamadı: %v", err)
 	}
 }
